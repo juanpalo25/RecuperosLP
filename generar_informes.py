@@ -107,12 +107,71 @@ def pct_recupero_p(cargo: str, dp: float | None, p: float | None) -> float:
     return 0.0
 
 
+def _normalizar(s) -> str:
+    if s is None:
+        return ""
+    return re.sub(r"\s+", " ", str(s)).strip().lower()
+
+
+def _mapear_columnas(ws, requeridas: dict[str, list[str]]) -> dict[str, int]:
+    """Devuelve {clave: indice_columna} buscando por nombre de encabezado (match por substring).
+    `requeridas` es {clave: [alias...]}. Se toma el primer alias que aparezca en algun header.
+    """
+    headers = None
+    for row in ws.iter_rows(values_only=True):
+        headers = [_normalizar(c) for c in row]
+        break
+    if headers is None:
+        raise SystemExit(f"Hoja '{ws.title}' vacia.")
+    resultado: dict[str, int] = {}
+    for clave, alias in requeridas.items():
+        idx = None
+        for al in alias:
+            al_n = _normalizar(al)
+            for j, h in enumerate(headers):
+                if h == al_n or (al_n in h and h):
+                    idx = j
+                    break
+            if idx is not None:
+                break
+        if idx is None:
+            raise SystemExit(
+                f"No se encontro columna para '{clave}' en hoja '{ws.title}'. "
+                f"Alias probados: {alias}. Headers: {headers}"
+            )
+        resultado[clave] = idx
+    return resultado
+
+
 def leer_control_promos(ws) -> dict[str, ComitenteData]:
+    cols = _mapear_columnas(ws, {
+        "local": ["Local"],
+        "com": ["Comitente"],
+        "promo": ["Benef Desc", "Promocion", "Promo"],
+        "cod_prod": ["Cod Prod", "SKU"],
+        "importe": ["Importe SUM", "Importe"],
+        "iva": ["Iva SUM", "IVA"],
+        "desc": ["Descripcion", "Descripción", "Razon Social"],
+        "fecha": ["Fecha"],
+        "cargo": ["Cargo"],
+        "cdp": ["Cargo DP"],
+        "cp": ["Cargo P"],
+    })
     comitentes: dict[str, ComitenteData] = {}
     for i, row in enumerate(ws.iter_rows(values_only=True)):
         if i == 0:
             continue
-        local, rubro, com, promo, cod_prod, producto, benef_id, importe, iva, desc, fecha, cargo, cdp, cp = row[:14]
+        local = row[cols["local"]] if cols["local"] < len(row) else None
+        com = row[cols["com"]] if cols["com"] < len(row) else None
+        promo = row[cols["promo"]] if cols["promo"] < len(row) else None
+        cod_prod = row[cols["cod_prod"]] if cols["cod_prod"] < len(row) else None
+        importe = row[cols["importe"]] if cols["importe"] < len(row) else None
+        iva = row[cols["iva"]] if cols["iva"] < len(row) else None
+        desc = row[cols["desc"]] if cols["desc"] < len(row) else None
+        fecha = row[cols["fecha"]] if cols["fecha"] < len(row) else None
+        cargo = row[cols["cargo"]] if cols["cargo"] < len(row) else None
+        cdp = row[cols["cdp"]] if cols["cdp"] < len(row) else None
+        cp = row[cols["cp"]] if cols["cp"] < len(row) else None
         if not com or cargo not in ("P", "C"):
             continue
         if importe is None or importe == 0:
@@ -155,11 +214,18 @@ def construir_mapas_maestro(
     desc_map: dict[int, str] = {}
     com_map: dict[int, float] = {}
 
+    cols_v = _mapear_columnas(ws_ventas, {
+        "sku": ["SKU"],
+        "descripcion": ["Descripcion", "Descripción"],
+    })
+    idx_sku_v = cols_v["sku"]
+    idx_desc_v = cols_v["descripcion"]
+
     # Primero recorro Ventas: suele traer el nombre comercial actual.
     for i, row in enumerate(ws_ventas.iter_rows(values_only=True)):
         if i == 0:
             continue
-        sku = row[11]
+        sku = row[idx_sku_v] if idx_sku_v < len(row) else None
         if sku is None:
             continue
         try:
@@ -168,9 +234,18 @@ def construir_mapas_maestro(
             continue
         if sku_int not in skus_necesarios or sku_int in desc_map:
             continue
-        descripcion = row[12]
+        descripcion = row[idx_desc_v] if idx_desc_v < len(row) else None
         if descripcion:
             desc_map[sku_int] = str(descripcion)
+
+    cols_m = _mapear_columnas(ws_maestro, {
+        "cod_prod": ["Cod Prod", "SKU"],
+        "descripcion": ["Descrip", "Descripcion", "Descripción"],
+        "comision": ["Comision", "Comisión"],
+    })
+    idx_cod_m = cols_m["cod_prod"]
+    idx_desc_m = cols_m["descripcion"]
+    idx_com_m = cols_m["comision"]
 
     # Maestro: comision para todos; descripcion si todavia falta.
     desc_pendientes = skus_necesarios - set(desc_map.keys())
@@ -179,7 +254,7 @@ def construir_mapas_maestro(
     for i, row in enumerate(ws_maestro.iter_rows(values_only=True)):
         if i == 0:
             continue
-        cod = row[0]
+        cod = row[idx_cod_m] if idx_cod_m < len(row) else None
         if cod is None:
             continue
         try:
@@ -189,12 +264,12 @@ def construir_mapas_maestro(
         if cod_int not in skus_necesarios:
             continue
         if cod_int in desc_pendientes:
-            descripcion = row[6]
+            descripcion = row[idx_desc_m] if idx_desc_m < len(row) else None
             if descripcion:
                 desc_map[cod_int] = str(descripcion)
                 desc_pendientes.discard(cod_int)
         if cod_int in com_pendientes:
-            com_raw = row[10]  # columna K 'Comision'
+            com_raw = row[idx_com_m] if idx_com_m < len(row) else None
             if com_raw is not None and com_raw != "":
                 try:
                     com_map[cod_int] = float(com_raw) / 100.0
@@ -637,6 +712,9 @@ def main():
         raise SystemExit("No se encontro la hoja 'Control Promos'.")
     if "Ventas" not in wb.sheetnames:
         raise SystemExit("No se encontro la hoja 'Ventas'.")
+    hoja_maestro = next((s for s in wb.sheetnames if s.strip().lower().startswith("maestro")), None)
+    if hoja_maestro is None:
+        raise SystemExit(f"No se encontro ninguna hoja 'Maestro*'. Hojas: {wb.sheetnames}")
 
     print("Procesando 'Control Promos'...")
     comitentes = leer_control_promos(wb["Control Promos"])
@@ -648,9 +726,9 @@ def main():
     print("Procesando 'Ventas' (filtrando por SKUs con promo)...")
     cargar_ventas_relevantes(wb["Ventas"], comitentes)
 
-    print("Cruzando descripciones y comisiones (Ventas + Maestro)...")
+    print(f"Cruzando descripciones y comisiones (Ventas + '{hoja_maestro}')...")
     wb_ro = openpyxl.load_workbook(archivo, read_only=True, data_only=True)
-    mapa_desc, mapa_com = construir_mapas_maestro(wb_ro["Ventas"], wb_ro["Maestro 11-11"], skus_necesarios)
+    mapa_desc, mapa_com = construir_mapas_maestro(wb_ro["Ventas"], wb_ro[hoja_maestro], skus_necesarios)
     aplicar_metadatos(comitentes, mapa_desc, mapa_com)
     print(f"  Descripciones resueltas: {len(mapa_desc)}/{len(skus_necesarios)}")
     print(f"  Comisiones resueltas:    {len(mapa_com)}/{len(skus_necesarios)}")
